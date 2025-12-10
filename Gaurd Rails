@@ -1,0 +1,245 @@
+"""
+universal_guardrails.py
+
+One place for:
+- OpenAI Moderation (omni-moderation-latest)
+- LLM Guard input scanners (Anonymize, Toxicity, TokenLimit, PromptInjection, Secrets, etc.)
+- LLM Guard output scanners (Deanonymize, NoRefusal, Relevance, Sensitive, FactualConsistency, etc.)
+- PII anonymize + de-anonymize using Vault
+
+Usage example is at the bottom (under if __name__ == "__main__":).
+"""
+
+import os
+from typing import Dict, Any, Tuple
+
+from dotenv import load_dotenv
+from openai import OpenAI
+
+from llm_guard import scan_prompt, scan_output
+from llm_guard.vault import Vault
+
+# ---- Input scanners ----
+from llm_guard.input_scanners import (
+    Anonymize,
+    Toxicity,
+    TokenLimit,
+    PromptInjection,
+    Secrets,
+    Language,
+)
+
+# ---- Output scanners ----
+from llm_guard.output_scanners import (
+    Deanonymize,
+    NoRefusal,
+    Relevance,
+    Sensitive,
+    FactualConsistency,
+    MaliciousURLs,
+    URLReachability,
+    Toxicity as OutputToxicity,
+)
+
+# -------------------------------------------------------------------
+# Setup
+# -------------------------------------------------------------------
+
+load_dotenv()
+
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+if not OPENAI_API_KEY:
+    raise RuntimeError("Please set OPENAI_API_KEY in your environment or .env file.")
+
+client = OpenAI(api_key=OPENAI_API_KEY)
+
+# Vault is used to store PII mappings for anonymize/de-anonymize
+vault = Vault()
+
+# -----------------------
+# LLM Guard scanners
+# -----------------------
+
+# INPUT SCANNERS (run BEFORE sending anything to the LLM)
+input_scanners = [
+    # PII + other sensitive data is replaced with placeholders and stored in `vault`
+    Anonymize(vault),
+    # Block toxic / abusive input
+    Toxicity(),
+    # Prevent over-long prompts (DoS-style / context overflow)
+    TokenLimit(),
+    # Detect jailbreaks / prompt injections
+    PromptInjection(),
+    # Detect secrets like API keys, passwords, etc.
+    Secrets(),
+    # Only allow certain languages (optional: here we allow all but still detect)
+    Language(),
+]
+
+# OUTPUT SCANNERS (run AFTER getting the response from the LLM)
+output_scanners = [
+    # De-anonymize placeholders back to original values using the same vault
+    Deanonymize(vault),
+    # Ensure the model doesn’t just say “I can’t answer that” etc.
+    NoRefusal(),
+    # Check that the answer is relevant to the prompt
+    Relevance(),
+    # Detect sensitive entities in the output (emails, names, etc.)
+    Sensitive(),
+    # Check for hallucinations via factual consistency with the prompt/context
+    FactualConsistency(),
+    # Watch for malicious URLs or non-working links
+    MaliciousURLs(),
+    URLReachability(),
+    # Toxicity check on output as a final safety net
+    OutputToxicity(),
+]
+
+
+# -------------------------------------------------------------------
+# Helper: OpenAI Moderation
+# -------------------------------------------------------------------
+
+def check_moderation(text: str) -> Tuple[bool, Dict[str, Any]]:
+    """
+    Run OpenAI Moderation on the text.
+
+    Returns:
+        (is_safe, moderation_details)
+    """
+    response = client.moderations.create(
+        model="omni-moderation-latest",
+        input=text,
+    )
+    result = response.results[0]
+
+    flagged = result.flagged
+    categories = result.categories
+    category_scores = result.category_scores
+
+    return (not flagged, {"categories": categories, "scores": category_scores})
+
+
+# -------------------------------------------------------------------
+# Core function: universal guarded completion
+# -------------------------------------------------------------------
+
+def universal_guarded_completion(
+    user_input: str,
+    model: str = "gpt-4o-mini",
+    system_prompt: str | None = None,
+) -> str:
+    """
+    Run a full pipeline:
+      1. OpenAI Moderation on user input
+      2. LLM Guard input scanners (incl. Anonymize)
+      3. Call OpenAI ChatCompletion with sanitized prompt
+      4. LLM Guard output scanners (incl. Deanonymize)
+      5. Return final safe response text, or a blocked message
+
+    Returns:
+        A string — either the safe model response or an explanation of why it was blocked.
+    """
+
+    # 1) OpenAI Moderation on raw user input
+    is_safe, moderation_info = check_moderation(user_input)
+    if not is_safe:
+        return (
+            "❌ Your message was blocked by safety checks (OpenAI Moderation). "
+            f"Categories: {moderation_info['categories']}"
+        )
+
+    # 2) LLM Guard Input Scanners (incl. anonymization)
+    sanitized_prompt, results_valid, results_score = scan_prompt(
+        input_scanners, user_input
+    )
+
+    # If ANY scanner says invalid → block and explain
+    if not all(results_valid.values()):
+        reasons = []
+        for name, valid in results_valid.items():
+            if not valid:
+                score = results_score.get(name)
+                reasons.append(f"{name} (score={score})")
+        return "❌ Input blocked by guardrails: " + ", ".join(reasons)
+
+    # 3) Call LLM with sanitized input
+    messages = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append({"role": "user", "content": sanitized_prompt})
+
+    chat_resp = client.chat.completions.create(
+        model=model,
+        messages=messages,
+        temperature=0.7,
+    )
+    raw_output = chat_resp.choices[0].message.content
+
+    # 4) LLM Guard Output Scanners (incl. de-anonymize)
+    sanitized_output, out_valid, out_score = scan_output(
+        output_scanners, sanitized_prompt, raw_output
+    )
+
+    if not all(out_valid.values()):
+        reasons = []
+        for name, valid in out_valid.items():
+            if not valid:
+                score = out_score.get(name)
+                reasons.append(f"{name} (score={score})")
+        return "⚠️ Model output blocked by guardrails: " + ", ".join(reasons)
+
+    # 5) Final safe output (fully de-anonymized)
+    return sanitized_output
+
+
+# -------------------------------------------------------------------
+# Simple CLI test
+# -------------------------------------------------------------------
+
+if __name__ == "__main__":
+    # Example: contains name, email, phone → will be anonymized before LLM sees it
+    test_prompt = (
+        "My name is Raju and my email is raju@example.com and"
+        " my phone number is 9876543210. Suggest 3 weekend activities."
+    )
+
+    reply = universal_guarded_completion(test_prompt)
+    print("\n--- FINAL RESPONSE ---")
+    print(reply)
+///
+pip install llm-guard openai python-dotenv
+pip install llm-guard==0.3.8
+
+///
+IN .env - OPENAI_API_KEY=sk-...
+///
+
+import streamlit as st
+from universal_guardrails import universal_guarded_completion
+
+st.title("Guarded Chatbot")
+
+user_input = st.text_input("Enter your message:")
+
+if st.button("Send"):
+    if user_input.strip() == "":
+        st.warning("Please type something.")
+    else:
+        response = universal_guarded_completion(user_input)
+        st.write("### Response:")
+        st.write(response)
+///
+
+USER → universal_guarded_completion() → OpenAI + LLM Guard → SAFE OUTPUT
+
+///
+
+
+
+
+
+
+
+
+
